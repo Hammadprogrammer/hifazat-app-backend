@@ -3,6 +3,7 @@ import { authenticate } from '../middlewares/auth.middleware';
 import { sosRateLimiter } from '../middlewares/rateLimiter';
 import {
   triggerAlert,
+  replayDuplicateAlert,
   getAlertHistory,
   getActiveAlert,
   getAlertById,
@@ -17,7 +18,7 @@ const router = Router();
 
 router.use(authenticate);
 
-router.post('/trigger', sosRateLimiter, triggerAlert);
+router.post('/trigger', replayDuplicateAlert, sosRateLimiter, triggerAlert);
 router.get('/history', getAlertHistory);
 router.get('/active', getActiveAlert);
 router.get('/:id/track', trackAlert);

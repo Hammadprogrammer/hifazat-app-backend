@@ -1,4 +1,5 @@
-import { Response } from 'express';
+import { NextFunction, Response } from 'express';
+import { Prisma } from '@prisma/client';
 import prisma from '../config/db';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { notifyContacts } from '../services/notification.service';
@@ -38,6 +39,43 @@ function buildAlertMessage(
   return lines.join('\n');
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Client-generated alert ID (UUID) used for idempotent retries, or null. */
+function clientAlertId(body: unknown): string | null {
+  const id = (body as { alertId?: unknown } | undefined)?.alertId;
+  return typeof id === 'string' && UUID_RE.test(id) ? id.toLowerCase() : null;
+}
+
+async function replayAlert(req: AuthenticatedRequest, res: Response, id: string): Promise<boolean> {
+  const existing = await prisma.alert.findUnique({ where: { id } });
+  if (!existing) return false;
+  if (existing.userId !== req.userId) {
+    res.status(409).json({ success: false, message: 'Alert ID already in use' });
+    return true;
+  }
+  res.status(existing.status === 'FAILED' ? 422 : 200).json({
+    success: existing.status !== 'FAILED',
+    message: existing.status === 'FAILED' ? 'None of your emergency contacts could be alerted.' : undefined,
+    data: { alert: existing, duplicate: true, dispatches: [], skipped: [] },
+  });
+  return true;
+}
+
+/**
+ * Runs before the SOS rate limiter: a retry of an alert that was already created
+ * (same client alertId) returns the original alert instead of sending it again.
+ */
+export async function replayDuplicateAlert(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const id = clientAlertId(req.body);
+    if (id && (await replayAlert(req, res, id))) return;
+  } catch (err) {
+    console.error('[alert.replayDuplicateAlert]', err);
+  }
+  next();
+}
+
 /** POST /api/alerts/trigger — sends an in-app alert (push + inbox) to all registered emergency contacts */
 export async function triggerAlert(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -48,8 +86,14 @@ export async function triggerAlert(req: AuthenticatedRequest, res: Response): Pr
       message?: string;
       address?: string;
       source?: string;
+      userId?: string;
     };
     const { message, address, source } = body;
+    const alertId = clientAlertId(body);
+    if (body.userId != null && body.userId !== req.userId) {
+      res.status(403).json({ success: false, message: 'User mismatch' });
+      return;
+    }
     const coords = isValidCoords(body.latitude, body.longitude) ? body : null;
     const latitude = (coords?.latitude as number | undefined) ?? null;
     const longitude = (coords?.longitude as number | undefined) ?? null;
@@ -72,17 +116,27 @@ export async function triggerAlert(req: AuthenticatedRequest, res: Response): Pr
       return;
     }
 
-    const alert = await prisma.alert.create({
-      data: {
-        userId: user.id,
-        latitude,
-        longitude,
-        address: address?.trim() || null,
-        message: message?.trim() || null,
-        source: source?.trim() || 'sos',
-        status: 'PENDING',
-      },
-    });
+    let alert;
+    try {
+      alert = await prisma.alert.create({
+        data: {
+          ...(alertId ? { id: alertId } : {}),
+          userId: user.id,
+          latitude,
+          longitude,
+          address: address?.trim() || null,
+          message: message?.trim() || null,
+          source: source?.trim() || 'sos',
+          status: 'PENDING',
+        },
+      });
+    } catch (err) {
+      // Concurrent retry with the same alertId already created it.
+      if (alertId && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        if (await replayAlert(req, res, alertId)) return;
+      }
+      throw err;
+    }
 
     if (latitude != null && longitude != null) {
       await prisma.alertLocation.create({
